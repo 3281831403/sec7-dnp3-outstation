@@ -3,6 +3,7 @@
 from .frames import (
     Apdu,
     ApplicationError,
+    ControlFormatError,
     LinkError,
     LinkFrame,
     ObjectHeader,
@@ -24,6 +25,7 @@ from .frames import (
 __all__ = [
     "Apdu",
     "ApplicationError",
+    "ControlFormatError",
     "LinkError",
     "LinkFrame",
     "ObjectHeader",
