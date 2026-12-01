@@ -42,6 +42,10 @@ class ApplicationError(ValueError):
     """Raised when an application PDU cannot be decoded."""
 
 
+class ControlFormatError(ApplicationError):
+    """Raised when a control request's object data does not match its indexes."""
+
+
 @dataclass(frozen=True)
 class LinkFrame:
     control: int
@@ -111,7 +115,7 @@ def crc16(data):
                 crc = (crc >> 1) ^ 0xA6BC
             else:
                 crc >>= 1
-    return crc
+    return crc ^ 0xFFFF
 
 
 def parse_link(frame):
@@ -126,7 +130,7 @@ def parse_link(frame):
     if data_length < 0:
         raise LinkError("length field below the header size")
     blocks = (data_length + BLOCK - 1) // BLOCK
-    if len(raw) != HEADER_BYTES + data_length:
+    if len(raw) != HEADER_BYTES + data_length + 2 * blocks:
         raise LinkError("frame size does not match the length field")
     stored = int.from_bytes(raw[8:10], "little")
     if stored != crc16(raw[0:8]):
@@ -141,7 +145,7 @@ def parse_link(frame):
         take = min(BLOCK, remaining)
         block = raw[offset:offset + take]
         stored_block = int.from_bytes(raw[offset + take:offset + take + 2], "little")
-        if take == BLOCK and stored_block != crc16(block):
+        if stored_block != crc16(block):
             raise LinkError("bad data block crc")
         data.extend(block)
         offset += take + 2
@@ -158,8 +162,8 @@ def parse_transport(data):
         raise TransportError("empty transport segment")
     header = raw[0]
     return TransportSegment(
-        fir=True,
-        fin=True,
+        fir=bool(header & FIR),
+        fin=bool(header & FIN),
         sequence=header & 0x3F,
         payload=raw[1:],
     )
@@ -204,14 +208,20 @@ def parse_apdu(payload):
         elif qualifier == 0x06:
             count = 0
         else:
+            if function in (SELECT, OPERATE, DIRECT_OPERATE):
+                raise ControlFormatError("unsupported qualifier")
             raise ApplicationError("unsupported qualifier")
         size = OBJECT_SIZES.get((group, variation))
         if size is None:
+            if function in (SELECT, OPERATE, DIRECT_OPERATE):
+                raise ControlFormatError("unsupported object group")
             raise ApplicationError("unsupported object group")
         if function not in (SELECT, OPERATE, DIRECT_OPERATE):
             size = 0
         block = raw[index:index + size * count]
         if len(block) != size * count:
+            if function in (SELECT, OPERATE, DIRECT_OPERATE):
+                raise ControlFormatError("truncated control object data")
             raise ApplicationError("truncated object data")
         index += size * count
         objects.append(
@@ -256,17 +266,17 @@ def control_points(apdu):
     points = []
     for header in apdu.objects:
         if header.group != 12 or header.variation != 1:
-            raise ApplicationError("unsupported control object")
+            raise ControlFormatError("unsupported control object")
         if header.qualifier == 0x17:
             indices = header.indices
         elif header.qualifier == 0x00:
             indices = tuple(range(header.start, header.stop + 1))
         else:
-            raise ApplicationError("control object needs indexes")
+            raise ControlFormatError("control object needs indexes")
         if len(indices) * CROB != len(header.data):
-            raise ApplicationError("control data does not match the indexes")
+            raise ControlFormatError("control data does not match the indexes")
         for position, index in enumerate(indices):
-            chunk = header.data[position * 9:(position + 1) * 9]
+            chunk = header.data[position * CROB:(position + 1) * CROB]
             points.append((index, chunk[0]))
     return tuple(points)
 
@@ -292,6 +302,10 @@ def _reassemble(segment, station):
     if not station.assembly:
         raise TransportError("continuation without a start fragment")
     previous = station.assembly[-1]
+    expected = (previous.sequence + 1) & 0x3F
+    if segment.sequence != expected:
+        station.assembly = []
+        raise TransportError("fragment sequence gap")
     station.assembly.append(segment)
     if segment.fin:
         payload = b"".join(item.payload for item in station.assembly)
@@ -308,14 +322,21 @@ def _read(apdu, station):
     complete = all(index in station.values for index in wanted)
     return Response(
         function=READ,
-        status=STATUS_OK,
+        status=STATUS_OK if complete else STATUS_NO_SELECT,
         points=points,
         reason="read complete" if complete else "some points are unknown",
     )
 
 
 def _control(apdu, station):
-    points = control_points(apdu)
+    try:
+        points = control_points(apdu)
+    except ControlFormatError as error:
+        return Response(
+            function=apdu.function,
+            status=STATUS_BAD_CODE,
+            reason=str(error),
+        )
     for _index, code in points:
         if code not in (0x01, 0x02):
             return Response(
@@ -328,9 +349,22 @@ def _control(apdu, station):
             station.selects[index] = code
         return Response(function=SELECT, status=STATUS_OK, reason="selected")
     if apdu.function == OPERATE:
+        # Validate every point before touching any state: a control request
+        # either takes effect in full or not at all.
+        for index, code in points:
+            if station.selects.get(index) != code:
+                return Response(
+                    function=OPERATE,
+                    status=STATUS_NO_SELECT,
+                    reason="no matching select",
+                )
         for index, code in points:
             _apply(station, index, code)
+            station.selects.pop(index, None)
         return Response(function=OPERATE, status=STATUS_OK, reason="operated")
+    # A direct operate discards any pending select for the points it touches.
+    for index, _code in points:
+        station.selects.pop(index, None)
     for index, code in points:
         _apply(station, index, code)
     return Response(function=DIRECT_OPERATE, status=STATUS_OK, reason="direct operate")
@@ -354,14 +388,21 @@ def handle_frame(frame, station):
     try:
         apdu = parse_apdu(payload)
     except ApplicationError as error:
+        # A frame that passed the link and transport layers is still
+        # delivered: a malformed control request is answered at the
+        # application layer instead of being swallowed. Only CRC failures
+        # and incomplete fragments are silent drops.
+        if len(payload) >= 2 and payload[1] in (SELECT, OPERATE, DIRECT_OPERATE):
+            return Response(
+                function=payload[1],
+                status=STATUS_BAD_CODE,
+                reason=str(error),
+            )
         return Response(dropped=True, reason=str(error))
     if apdu.function == READ:
         return _read(apdu, station)
     if apdu.function in (SELECT, OPERATE, DIRECT_OPERATE):
-        try:
-            return _control(apdu, station)
-        except ApplicationError as error:
-            return Response(dropped=True, reason=str(error))
+        return _control(apdu, station)
     return Response(
         function=apdu.function, status=STATUS_UNSUPPORTED, reason="unsupported function"
     )
